@@ -30,7 +30,7 @@ third-party libraries and fonts inside it, and a `manifest.json` listing the fon
 
 ## Building
 
-A build takes several hours and tens of GB of disk. The results are `soffice.wasm`, `soffice.js`, `soffice.data`,
+A build takes several hours and tens of GB of disk. The results are `soffice.wasm`, `soffice.mjs` (an ES module loader), `soffice.data`,
 `manifest.json`, `SHA256SUMS` and the licence files.
 
 **On GitHub:** Actions → *Build engine* → *Run workflow*. Pushing a tag such as `v1.0.0` builds and publishes a

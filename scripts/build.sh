@@ -86,13 +86,29 @@ ccache -s 2>/dev/null | head -12 || true
 log "Package"
 rm -rf "${OUTPUT_DIR:?}"/*
 mkdir -p "${OUTPUT_DIR}/licenses"
-cp instdir/program/soffice.wasm instdir/program/soffice.js instdir/program/soffice.data "${OUTPUT_DIR}/"
-[ -f instdir/program/soffice.worker.js ] && cp instdir/program/soffice.worker.js "${OUTPUT_DIR}/"
+ls -l instdir/program | grep -i soffice || true
+# The patch builds the loader as an ES module (soffice.mjs); older setups name it soffice.js.
+loader=""
+for name in soffice.mjs soffice.js; do
+  if [ -f "instdir/program/${name}" ]; then loader="${name}"; break; fi
+done
+if [ -z "${loader}" ]; then
+  echo "No soffice.mjs or soffice.js in instdir/program." >&2
+  exit 1
+fi
+cp instdir/program/soffice.wasm "instdir/program/${loader}" instdir/program/soffice.data "${OUTPUT_DIR}/"
+for extra in soffice.worker.mjs soffice.worker.js; do
+  if [ -f "instdir/program/${extra}" ]; then cp "instdir/program/${extra}" "${OUTPUT_DIR}/"; fi
+done
 # The file packager writes the build path of soffice.data into the loader; make it relative.
 sed -i -E 's#(PACKAGE_NAME=)(["'"'"'])[^"'"'"']*emscripten_fs_image/soffice\.data\2#\1\2soffice.data\2#g;
-           s#datafile_[^"'"'"']*emscripten_fs_image/soffice\.data#datafile_soffice.data#g' "${OUTPUT_DIR}/soffice.js"
+           s#datafile_[^"'"'"']*emscripten_fs_image/soffice\.data#datafile_soffice.data#g' "${OUTPUT_DIR}/${loader}"
+if grep -q 'emscripten_fs_image' "${OUTPUT_DIR}/${loader}"; then
+  echo "warning: ${loader} still mentions the build path of soffice.data:" >&2
+  grep -o '.\{60\}emscripten_fs_image.\{40\}' "${OUTPUT_DIR}/${loader}" | head -3 >&2 || true
+fi
 for f in instdir/LICENSE* instdir/NOTICE* instdir/CREDITS*; do
-  [ -e "$f" ] && cp "$f" "${OUTPUT_DIR}/licenses/"
+  if [ -e "$f" ]; then cp "$f" "${OUTPUT_DIR}/licenses/"; fi
 done
 cp /engine/patches/*.patch "${OUTPUT_DIR}/licenses/"
 

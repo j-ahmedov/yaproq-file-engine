@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free disk space
         run: |
@@ -36,7 +36,7 @@ jobs:
         run: grep -v '^#' engine.env | grep '=' >> "$GITHUB_ENV"
 
       - name: Restore compiler cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ env.WORK }}/ccache
           key: ccache-${{ env.LO_TAG }}-${{ hashFiles('config/**', 'patches/**') }}-${{ github.run_id }}
@@ -68,7 +68,7 @@ jobs:
 
       - name: Save compiler cache
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ env.WORK }}/ccache
           key: ccache-${{ env.LO_TAG }}-${{ hashFiles('config/**', 'patches/**') }}-${{ github.run_id }}
@@ -83,5 +83,5 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "Engine $GITHUB_REF_NAME ($LO_TAG)" \
             --notes "LibreOffice $LO_TAG (commit $LO_COMMIT), Emscripten $EMSDK_VERSION. Source: this repository at $GITHUB_REF_NAME plus the LibreOffice tag above. See manifest.json for checksums and the font list." \
-            soffice.wasm soffice.js soffice.data manifest.json SHA256SUMS licenses.tar.gz \
-            $( [ -f soffice.worker.js ] && echo soffice.worker.js )
+            soffice.wasm soffice.data manifest.json SHA256SUMS licenses.tar.gz \
+            $(ls soffice*.mjs soffice*.js 2>/dev/null)
