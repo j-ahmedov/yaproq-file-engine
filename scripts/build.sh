@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Builds the engine inside the build container (see Dockerfile). Safe to run again: it reuses the
+# source and compiled files in /build and only redoes what changed.
+#
+#   BUILD_JOBS   parallel compile jobs (default: number of CPUs)
+#   OUTPUT_DIR   where the release files go (default: /output)
+set -euo pipefail
+
+# shellcheck disable=SC1091
+source /engine/engine.env
+BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
+OUTPUT_DIR="${OUTPUT_DIR:-/output}"
+LO_DIR=/build/lo
+PATCH=/engine/patches/0001-wasm-headless-build.patch
+
+log() { printf '\n== %s  [%s]\n' "$1" "$(date -u +%H:%M:%S)"; }
+
+log "Emscripten ${EMSDK_VERSION}"
+# shellcheck disable=SC1091
+source /opt/emsdk/emsdk_env.sh >/dev/null
+emcc --version | head -1
+
+log "LibreOffice source ${LO_TAG}"
+if [ ! -d "${LO_DIR}/.git" ]; then
+  git clone --depth 1 --branch "${LO_TAG}" "${LO_GIT}" "${LO_DIR}"
+fi
+cd "${LO_DIR}"
+actual="$(git rev-parse HEAD)"
+if [ "${actual}" != "${LO_COMMIT}" ]; then
+  echo "Source is at ${actual}, expected ${LO_COMMIT} for ${LO_TAG}. Delete the build volume and start again." >&2
+  exit 1
+fi
+echo "commit ${actual} (matches engine.env)"
+
+log "Patch"
+if git apply --reverse --check "${PATCH}" 2>/dev/null; then
+  echo "already applied"
+else
+  git apply "${PATCH}"
+  echo "applied $(basename "${PATCH}")"
+fi
+
+log "Configure"
+stamp="$(sha256sum /engine/config/autogen.input "${PATCH}" | sha256sum | cut -c1-16)"
+if [ -f config_host.mk ] && [ "$(cat .yaproq-config-stamp 2>/dev/null)" = "${stamp}" ]; then
+  echo "configuration unchanged"
+else
+  cp /engine/config/autogen.input autogen.input
+  ./autogen.sh
+  echo "${stamp}" > .yaproq-config-stamp
+fi
+grep -E '^export (MPL_SUBSET|ENABLE_WASM_STRIP|DISABLE_GUI)=' config_host.mk || true
+if ! grep -q '^export MPL_SUBSET=TRUE' config_host.mk; then
+  echo "MPL_SUBSET is not on: the build would include GPL/LGPL-only parts. Stopping." >&2
+  exit 1
+fi
+
+log "Build (${BUILD_JOBS} jobs)"
+# The user autotext pack expects files a headless build never creates; supply empty ones when the folder
+# appears (same workaround as the upstream build script).
+autotext_dir="${LO_DIR}/workdir/CustomTarget/extras/source/autotext/user/mytexts"
+(
+  while sleep 10; do
+    if [ -d "${autotext_dir}" ] && [ ! -f "${autotext_dir}/BlockList.xml" ]; then
+      mkdir -p "${autotext_dir}/META-INF"
+      printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<block-list:block-list xmlns:block-list="http://openoffice.org/2001/block-list"/>' \
+        > "${autotext_dir}/BlockList.xml"
+      printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">' \
+        ' <manifest:file-entry manifest:media-type="application/vnd.sun.star.autotext" manifest:full-path="/"/>' \
+        ' <manifest:file-entry manifest:media-type="text/xml" manifest:full-path="BlockList.xml"/>' \
+        '</manifest:manifest>' > "${autotext_dir}/META-INF/manifest.xml"
+      touch "${autotext_dir}/mimetype"
+    fi
+  done
+) &
+helper=$!
+trap 'kill ${helper} 2>/dev/null || true' EXIT
+
+started=$(date +%s)
+make -j"${BUILD_JOBS}"
+echo "build took $(( ($(date +%s) - started) / 60 )) min"
+ccache -s 2>/dev/null | head -12 || true
+
+log "Package"
+rm -rf "${OUTPUT_DIR:?}"/*
+mkdir -p "${OUTPUT_DIR}/licenses"
+cp instdir/program/soffice.wasm instdir/program/soffice.js instdir/program/soffice.data "${OUTPUT_DIR}/"
+[ -f instdir/program/soffice.worker.js ] && cp instdir/program/soffice.worker.js "${OUTPUT_DIR}/"
+# The file packager writes the build path of soffice.data into the loader; make it relative.
+sed -i -E 's#(PACKAGE_NAME=)(["'"'"'])[^"'"'"']*emscripten_fs_image/soffice\.data\2#\1\2soffice.data\2#g;
+           s#datafile_[^"'"'"']*emscripten_fs_image/soffice\.data#datafile_soffice.data#g' "${OUTPUT_DIR}/soffice.js"
+for f in instdir/LICENSE* instdir/NOTICE* instdir/CREDITS*; do
+  [ -e "$f" ] && cp "$f" "${OUTPUT_DIR}/licenses/"
+done
+cp /engine/patches/*.patch "${OUTPUT_DIR}/licenses/"
+
+python3 - "${OUTPUT_DIR}" "${LO_DIR}" <<'EOF'
+import hashlib, json, os, subprocess, sys, datetime
+out, lo = sys.argv[1], sys.argv[2]
+env = dict(l.strip().split('=', 1) for l in open('/engine/engine.env') if '=' in l and not l.startswith('#'))
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
+    return h.hexdigest()
+files = {}
+for name in sorted(os.listdir(out)):
+    p = os.path.join(out, name)
+    if os.path.isfile(p): files[name] = {'bytes': os.path.getsize(p), 'sha256': sha(p)}
+fonts_dir = os.path.join(lo, 'instdir/share/fonts/truetype')
+fonts = sorted(f for f in os.listdir(fonts_dir) if f.lower().endswith(('.ttf', '.otf'))) if os.path.isdir(fonts_dir) else []
+manifest = {
+    'libreoffice': {'tag': env['LO_TAG'], 'commit': env['LO_COMMIT'], 'git': env['LO_GIT']},
+    'emscripten': env['EMSDK_VERSION'],
+    'baseImage': env['BASE_IMAGE'],
+    'patches': {n: sha(os.path.join('/engine/patches', n)) for n in sorted(os.listdir('/engine/patches'))},
+    'configure': open('/engine/config/autogen.input').read().split(),
+    'fonts': fonts,
+    'files': files,
+    'builtAt': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+}
+json.dump(manifest, open(os.path.join(out, 'manifest.json'), 'w'), indent=2)
+with open(os.path.join(out, 'SHA256SUMS'), 'w') as f:
+    for n, v in files.items(): f.write(f"{v['sha256']}  {n}\n")
+print(json.dumps({k: v['bytes'] for k, v in files.items()}, indent=2))
+print(f'{len(fonts)} fonts')
+EOF
+
+log "Done: ${OUTPUT_DIR}"
+ls -lh "${OUTPUT_DIR}"

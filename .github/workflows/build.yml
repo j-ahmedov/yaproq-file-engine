@@ -1,0 +1,87 @@
+name: Build engine
+
+# Run by hand (Actions → Build engine → Run workflow), or by pushing a tag such as v1.0.0, which also
+# publishes the files as a GitHub release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h / /mnt
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/share/powershell
+          sudo docker image prune -a -f >/dev/null
+          # Build on whichever disk has more room.
+          root_free=$(df --output=avail -k / | tail -1)
+          mnt_free=$(df --output=avail -k /mnt | tail -1)
+          if [ "$mnt_free" -gt "$root_free" ]; then work=/mnt/engine; else work="$HOME/engine"; fi
+          sudo mkdir -p "$work/build" "$work/ccache" "$work/out"
+          sudo chown -R "$(id -u):$(id -g)" "$work"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+          df -h / /mnt
+
+      - name: Read engine.env
+        run: grep -v '^#' engine.env | grep '=' >> "$GITHUB_ENV"
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.WORK }}/ccache
+          key: ccache-${{ env.LO_TAG }}-${{ hashFiles('config/**', 'patches/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.LO_TAG }}-${{ hashFiles('config/**', 'patches/**') }}-
+            ccache-${{ env.LO_TAG }}-
+
+      - name: Build machine image
+        run: |
+          docker build \
+            --build-arg BASE_IMAGE="$BASE_IMAGE" \
+            --build-arg EMSDK_VERSION="$EMSDK_VERSION" \
+            --build-arg USER_ID="$(id -u)" --build-arg GROUP_ID="$(id -g)" \
+            -t yaproq-engine-builder .
+
+      - name: Build engine
+        # Stop a little before GitHub's 6-hour limit so the compiler cache still gets saved for the next run.
+        run: |
+          timeout 335m docker run --rm \
+            -v "$WORK/build:/build" -v "$WORK/ccache:/ccache" -v "$WORK/out:/output" \
+            -e BUILD_JOBS=4 \
+            yaproq-engine-builder
+
+      - name: Disk and cache usage
+        if: always()
+        run: |
+          df -h / /mnt
+          du -sh "$WORK/build" "$WORK/ccache" 2>/dev/null || true
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.WORK }}/ccache
+          key: ccache-${{ env.LO_TAG }}-${{ hashFiles('config/**', 'patches/**') }}-${{ github.run_id }}
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$WORK/out"
+          tar -czf licenses.tar.gz licenses
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "Engine $GITHUB_REF_NAME ($LO_TAG)" \
+            --notes "LibreOffice $LO_TAG (commit $LO_COMMIT), Emscripten $EMSDK_VERSION. Source: this repository at $GITHUB_REF_NAME plus the LibreOffice tag above. See manifest.json for checksums and the font list." \
+            soffice.wasm soffice.js soffice.data manifest.json SHA256SUMS licenses.tar.gz \
+            $( [ -f soffice.worker.js ] && echo soffice.worker.js )
